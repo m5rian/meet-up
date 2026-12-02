@@ -6,7 +6,7 @@
 	let { data }: { data: { events: EventSummary[] } } = $props();
 </script>
 
-<div class="space-y-4">
+<div class="mx-auto max-w-5xl space-y-4">
 	<div class="flex flex-wrap items-center justify-between gap-3">
 		<h1 class="text-xl font-bold text-gray-900">Your events</h1>
 		<a href={resolve('/events/new')}>

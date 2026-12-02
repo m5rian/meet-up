@@ -80,9 +80,6 @@ export const load: PageServerLoad = ({ params, locals }) => {
 			tz_id: event.tz_id,
 			date_range_start: event.date_range_start,
 			date_range_end: event.date_range_end,
-			time_window_start: event.time_window_start,
-			time_window_end: event.time_window_end,
-			slot_granularity_minutes: event.slot_granularity_minutes,
 			finalized_start_ts: event.finalized_start_ts,
 			finalized_end_ts: event.finalized_end_ts
 		},
@@ -156,23 +153,64 @@ export const actions: Actions = {
 		if (!participant) return fail(403, { availabilityError: 'You must join the event first.' });
 
 		const form = await request.formData();
-		const busyRaw = getFormString(form, 'busy_cells');
-		const freeRaw = getFormString(form, 'free_cells');
+		const unavailableRaw = getFormString(form, 'unavailable');
 
-		const parsed = parseCells(busyRaw, freeRaw);
+		const parsed = parseUnavailable(unavailableRaw);
 		if (!parsed.ok) return fail(400, { availabilityError: 'Invalid availability data.' });
-		const { busyCells, freeCells } = parsed.data;
+		const unavailable = parsed.data;
 
-		// Replace the user's manual blocks for this event.
-		db.delete(manualBlocks).where(eq(manualBlocks.participant_id, participant.id)).run();
-		for (const [start, end] of busyCells) {
-			db.insert(manualBlocks)
-				.values({ participant_id: participant.id, start_ts: start, end_ts: end, busy: true })
-				.run();
+		// The viewer's time zone (for the "within a single day" check).
+		const viewerRow = db
+			.select({ tz_id: users.tz_id })
+			.from(users)
+			.where(eq(users.id, locals.user.id))
+			.get();
+		const viewerTzId = viewerRow?.tz_id ?? 'UTC';
+
+		// Validate each slot and reject overlapping custom unavailability.
+		const intervals: { start_ts: string; end_ts: string }[] = [];
+		const seen: { start: DateTime; end: DateTime }[] = [];
+		for (const [startRaw, endRaw] of unavailable) {
+			const start = DateTime.fromISO(startRaw, { zone: 'utc' });
+			const end = DateTime.fromISO(endRaw, { zone: 'utc' });
+			if (!start.isValid || !end.isValid || end <= start) {
+				return fail(400, { availabilityError: 'Invalid availability interval.' });
+			}
+			const local = start.setZone(viewerTzId);
+			const localEnd = end.setZone(viewerTzId);
+			const date = local.toISODate();
+			if (!date || date < event.date_range_start || date > event.date_range_end) {
+				return fail(400, {
+					availabilityError: 'Availability must be within the event date range.'
+				});
+			}
+			// A slot must not span multiple days.
+			if (localEnd.toISODate() !== date) {
+				return fail(400, {
+					availabilityError: 'Unavailable slots cannot span multiple days.'
+				});
+			}
+			for (const s of seen) {
+				if (start < s.end && s.start < end) {
+					return fail(400, {
+						availabilityError: 'Unavailable slots cannot overlap each other.'
+					});
+				}
+			}
+			seen.push({ start, end });
+			intervals.push({ start_ts: start.toISO() ?? startRaw, end_ts: end.toISO() ?? endRaw });
 		}
-		for (const [start, end] of freeCells) {
+
+		// Replace the user's custom unavailability for this event.
+		db.delete(manualBlocks).where(eq(manualBlocks.participant_id, participant.id)).run();
+		for (const iv of intervals) {
 			db.insert(manualBlocks)
-				.values({ participant_id: participant.id, start_ts: start, end_ts: end, busy: false })
+				.values({
+					participant_id: participant.id,
+					start_ts: iv.start_ts,
+					end_ts: iv.end_ts,
+					busy: true
+				})
 				.run();
 		}
 
@@ -191,37 +229,22 @@ export const actions: Actions = {
 		const endRaw = getFormString(form, 'end_ts');
 		if (!startRaw || !endRaw) return fail(400, { finalizeError: 'Choose a time slot.' });
 
-		// The selected heatmap cell gives explicit UTC start/end; parse them.
+		// Free-form selection: the organizer drags out an exact start/end.
 		const start = DateTime.fromISO(startRaw, { zone: 'utc' });
 		const end = DateTime.fromISO(endRaw, { zone: 'utc' });
-		if (!start.isValid || !end.isValid) return fail(400, { finalizeError: 'Invalid time slot.' });
-
-		// A finalized meeting covers one grid cell: the duration must match the slot
-		// granularity, and the start must sit on a granularity boundary.
-		if (end.diff(start, 'minutes').minutes !== event.slot_granularity_minutes) {
-			return fail(400, {
-				finalizeError: 'The meeting must be exactly one slot long.'
-			});
-		}
-		if (start.minute % event.slot_granularity_minutes !== 0 || start.second !== 0) {
-			return fail(400, {
-				finalizeError: `The start time must be aligned to ${String(
-					event.slot_granularity_minutes
-				)} minutes.`
-			});
+		if (!start.isValid || !end.isValid || end <= start) {
+			return fail(400, { finalizeError: 'Invalid time slot.' });
 		}
 
+		// The meeting must fall on a single day within the event's date range.
 		const localStart = start.setZone(event.tz_id);
 		const localEnd = end.setZone(event.tz_id);
-		const windowOk =
-			event.time_window_start <= localStart.toFormat('HH:mm:ss') &&
-			localEnd.toFormat('HH:mm:ss') <= event.time_window_end;
-		if (!windowOk) {
-			return fail(400, { finalizeError: 'The slot must be inside the availability window.' });
-		}
 		const date = localStart.toISODate();
 		if (!date || date < event.date_range_start || date > event.date_range_end) {
 			return fail(400, { finalizeError: 'The slot must be within the event date range.' });
+		}
+		if (localEnd.toISODate() !== date) {
+			return fail(400, { finalizeError: 'The meeting must be within a single day.' });
 		}
 
 		db.update(events)
@@ -236,25 +259,18 @@ export const actions: Actions = {
 	}
 };
 
-function parseCells(
-	busyRaw: string,
-	freeRaw: string
-):
-	| { ok: true; data: { busyCells: [string, string][]; freeCells: [string, string][] } }
-	| { ok: false } {
-	let busyCells: unknown;
-	let freeCells: unknown;
+function parseUnavailable(raw: string): { ok: true; data: [string, string][] } | { ok: false } {
+	let parsed: unknown;
 	try {
-		busyCells = JSON.parse(busyRaw);
-		freeCells = JSON.parse(freeRaw);
+		parsed = JSON.parse(raw);
 	} catch {
 		return { ok: false };
 	}
-	if (!isCellList(busyCells) || !isCellList(freeCells)) return { ok: false };
-	return { ok: true, data: { busyCells, freeCells } };
+	if (!isIntervalList(parsed)) return { ok: false };
+	return { ok: true, data: parsed };
 }
 
-function isCellList(value: unknown): value is [string, string][] {
+function isIntervalList(value: unknown): value is [string, string][] {
 	if (!Array.isArray(value)) return false;
 	return value.every(
 		(cell) =>

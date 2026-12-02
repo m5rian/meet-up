@@ -2,7 +2,7 @@
 	import { enhance } from '$app/forms';
 	import { DateTime } from 'luxon';
 	import { SvelteSet } from 'svelte/reactivity';
-	import type { HeatmapData, HeatmapSlot } from '$lib/types';
+	import type { AvailabilityRun, HeatmapData, ParticipantBusy } from '$lib/types';
 	import { Button } from './';
 	import { EditIcon, CloseIcon } from './icons';
 	import ParticipantList from './ParticipantList.svelte';
@@ -10,57 +10,35 @@
 
 	interface Props {
 		heatmap: HeatmapData;
-		/** When true and the viewer is the organizer, cells can be clicked to select the final slot. */
+		/** When true and the viewer is the organizer, dragging on the grid selects the meeting time. */
 		finalizeMode?: boolean;
 		/** The selected final slot start (UTC ISO), highlighted when in finalize mode. */
 		selectedStart?: string | null;
+		/** The selected final slot end (UTC ISO), highlighted when in finalize mode. */
+		selectedEnd?: string | null;
 		onSelectSlot?: (start: string, end: string) => void;
 	}
 
-	let { heatmap, finalizeMode = false, selectedStart = null, onSelectSlot }: Props = $props();
+	let {
+		heatmap,
+		finalizeMode = false,
+		selectedStart = null,
+		selectedEnd = null,
+		onSelectSlot
+	}: Props = $props();
 
 	let editing = $state(false);
-	// Cells the user has marked busy in editing mode, keyed by `${rowIdx}:${dayIdx}`.
-	let busyCells = $state<Record<string, boolean>>({});
-	let hovered = $state<{ row: number; day: number } | null>(null);
+	// The viewer's custom unavailability slots as [start,end] UTC ISO pairs.
+	let slots = $state<[string, string][]>([]);
 	let saveError = $state<string | null>(null);
+	// The hovered minute range within a day, or null.
+	let hover = $state<{ day: number; start_minute: number; end_minute: number } | null>(null);
 	// Participant ids picked in the member list. When non-empty, the grid only
 	// counts these people, so you can see one person's (or a subgroup's) availability.
 	const filterIds = new SvelteSet<string>();
 
 	function toggleFilter(id: string): void {
 		if (!filterIds.delete(id)) filterIds.add(id);
-	}
-
-	let gridHeatmap = $derived.by((): HeatmapData => {
-		if (filterIds.size === 0) return heatmap;
-		const keep = (p: { id: string }) => filterIds.has(p.id);
-		return {
-			...heatmap,
-			cells: heatmap.cells.map((row) =>
-				row.map((slot) => {
-					const free = slot.free.filter(keep);
-					const busy = slot.busy.filter(keep);
-					const total = free.length + busy.length;
-					return { ...slot, free, busy, free_ratio: total > 0 ? free.length / total : 0 };
-				})
-			)
-		};
-	});
-
-	function cellKey(row: number, day: number): string {
-		return String(row) + ':' + String(day);
-	}
-
-	// The cell's UTC interval = viewer-local midnight of that day + row offset.
-	function cellInterval(row: number, day: number): [string, string] {
-		const dayStart = heatmap.days[day].start_ts;
-		const start = addMinutesUtc(dayStart, heatmap.rows[row].offset_minutes);
-		const end = addMinutesUtc(
-			dayStart,
-			heatmap.rows[row].offset_minutes + heatmap.rows[row].duration_minutes
-		);
-		return [start, end];
 	}
 
 	function addMinutesUtc(ts: string, minutes: number): string {
@@ -70,222 +48,164 @@
 		return iso ?? ts;
 	}
 
-	// The cells that are busy "by default" (sleep ∪ calendar), used to compute
-	// the manual override deltas on save.
-	function autoBusyCells(): Record<string, boolean> {
-		const map: Record<string, boolean> = {};
-		const blocks = [...heatmap.my_sleep_blocks, ...heatmap.my_calendar_blocks];
-		for (let r = 0; r < heatmap.rows.length; r++) {
-			for (let d = 0; d < heatmap.days.length; d++) {
-				const [cellStart, cellEnd] = cellInterval(r, d);
-				if (blocks.some(([s, e]) => s < cellEnd && cellStart < e)) {
-					map[cellKey(r, d)] = true;
-				}
+	// When the member filter is active, recompute the per-day availability runs
+	// from the filtered participants' busy intervals.
+	function buildRunsFromBusy(participants: ParticipantBusy[], dayStart: string): AvailabilityRun[] {
+		const MINUTES = 24 * 60;
+		const busyAt: number[] = new Array<number>(MINUTES).fill(0);
+		const ds = DateTime.fromISO(dayStart, { zone: 'utc' });
+		for (const p of participants) {
+			for (const [s, e] of p.busy) {
+				const st = DateTime.fromISO(s, { zone: 'utc' });
+				const et = DateTime.fromISO(e, { zone: 'utc' });
+				if (!st.isValid || !et.isValid) continue;
+				if (et <= ds) continue;
+				const dayEnd = ds.plus({ minutes: MINUTES });
+				if (st >= dayEnd) continue;
+				const lo = st < ds ? ds : st;
+				const hi = et > dayEnd ? dayEnd : et;
+				const loMin = Math.max(0, Math.round(lo.diff(ds, 'minutes').minutes));
+				const hiMin = Math.min(MINUTES, Math.round(hi.diff(ds, 'minutes').minutes));
+				for (let m = loMin; m < hiMin; m++) busyAt[m]++;
 			}
 		}
-		return map;
+		const total = participants.length;
+		const runs: AvailabilityRun[] = [];
+		for (let m = 0; m < MINUTES;) {
+			const freeCount = total - busyAt[m];
+			let len = 1;
+			while (m + len < MINUTES && total - busyAt[m + len] === freeCount) len++;
+			runs.push({ start_minute: m, minutes: len, free_count: freeCount });
+			m += len;
+		}
+		return runs;
 	}
 
+	// The data the grid renders. When filtering, recompute runs from the selected
+	// participants so the heatmap reflects only that subgroup.
+	let gridHeatmap = $derived.by((): HeatmapData => {
+		if (filterIds.size === 0) return heatmap;
+		const selected = heatmap.participant_busy.filter((p) => filterIds.has(p.participant.id));
+		return {
+			...heatmap,
+			runs: heatmap.days.map((day) => buildRunsFromBusy(selected, day.start_ts))
+		};
+	});
+
 	function enterEdit(): void {
-		// Pre-fill from the user's final busy blocks (sleep ∪ calendar ∪ manual busy − manual free).
-		const map: Record<string, boolean> = {};
-		for (let r = 0; r < heatmap.rows.length; r++) {
-			for (let d = 0; d < heatmap.days.length; d++) {
-				const [cellStart, cellEnd] = cellInterval(r, d);
-				if (heatmap.my_busy_blocks.some(([s, e]) => s < cellEnd && cellStart < e)) {
-					map[cellKey(r, d)] = true;
-				}
-			}
-		}
-		busyCells = map;
+		slots = heatmap.my_manual_busy.map((s) => [s[0], s[1]]);
 		saveError = null;
 		editing = true;
 	}
 
-	function toggleCell(row: number, day: number): void {
-		const key = cellKey(row, day);
-		busyCells[key] = !busyCells[key];
+	function cancelEdit(): void {
+		editing = false;
+		slots = [];
+		hover = null;
 	}
 
-	// Drag-to-paint: the cell where the drag starts decides the paint value (its
-	// toggled state), and every cell in the rectangle between that anchor and the
-	// pointer is set to it. Painting from a snapshot lets the rectangle shrink
-	// again when the pointer moves back.
-	let drag: {
-		row: number;
-		day: number;
-		value: boolean;
-		base: Record<string, boolean>;
-		last: string;
-	} | null = null;
-
-	function paintStart(row: number, day: number): void {
-		drag = {
-			row,
-			day,
-			value: !busyCells[cellKey(row, day)],
-			base: { ...busyCells },
-			last: ''
-		};
-		paintTo(row, day);
-	}
-
-	// Touch can't paint on pointerdown: the grid would then swallow every swipe
-	// and the page could not scroll. Instead a tap toggles one cell, a long press
-	// starts a drag, and a swipe scrolls (the browser takes the gesture over and
-	// fires pointercancel, which drops the pending press).
-	const LONG_PRESS_MS = 350;
-	let pressTimer: ReturnType<typeof setTimeout> | undefined;
-	let pendingTap: { row: number; day: number } | null = null;
-
-	function pressStart(row: number, day: number, pointerType: string): void {
-		if (pointerType !== 'touch') {
-			paintStart(row, day);
-			return;
-		}
-		pendingTap = { row, day };
-		pressTimer = setTimeout(() => {
-			pendingTap = null;
-			paintStart(row, day);
-		}, LONG_PRESS_MS);
-	}
-
-	function pressEnd(tap: boolean): void {
-		clearTimeout(pressTimer);
-		if (tap && pendingTap) toggleCell(pendingTap.row, pendingTap.day);
-		pendingTap = null;
-		drag = null;
-	}
-
-	// While a touch drag is active, stop the page from scrolling under the finger.
-	// Needs a non-passive listener, which Svelte's ontouchmove attribute is not.
-	$effect(() => {
-		if (!editing) return;
-		const block = (e: TouchEvent) => {
-			if (drag) e.preventDefault();
-		};
-		window.addEventListener('touchmove', block, { passive: false });
-		return () => {
-			window.removeEventListener('touchmove', block);
-		};
-	});
-
-	function paintTo(row: number, day: number): void {
-		if (!drag || drag.last === cellKey(row, day)) return;
-		drag.last = cellKey(row, day);
-		const next = { ...drag.base };
-		for (let r = Math.min(drag.row, row); r <= Math.max(drag.row, row); r++) {
-			for (let d = Math.min(drag.day, day); d <= Math.max(drag.day, day); d++) {
-				next[cellKey(r, d)] = drag.value;
-			}
-		}
-		busyCells = next;
-	}
-
-	// Compute the manual override deltas and submit them.
+	// Submit the current custom unavailability slots.
 	function onSave(event: SubmitEvent): void {
-		const auto = autoBusyCells();
-		const manualBusy: [string, string][] = [];
-		const manualFree: [string, string][] = [];
-		for (const key of Object.keys(busyCells)) {
-			if (busyCells[key] && !auto[key]) {
-				const [r, d] = key.split(':').map(Number);
-				manualBusy.push(cellInterval(r, d));
-			}
-		}
-		for (const key of Object.keys(auto)) {
-			if (!busyCells[key]) {
-				const [r, d] = key.split(':').map(Number);
-				manualFree.push(cellInterval(r, d));
-			}
-		}
 		const form = event.currentTarget as HTMLFormElement;
-		const busyInput = form.querySelector<HTMLInputElement>('input[name="busy_cells"]');
-		const freeInput = form.querySelector<HTMLInputElement>('input[name="free_cells"]');
-		if (busyInput) busyInput.value = JSON.stringify(manualBusy);
-		if (freeInput) freeInput.value = JSON.stringify(manualFree);
+		const input = form.querySelector<HTMLInputElement>('input[name="unavailable"]');
+		if (input) input.value = JSON.stringify(slots);
 	}
 
-	function hoveredSlot(): HeatmapSlot | null {
-		if (!hovered) return null;
-		return heatmap.cells[hovered.row]?.[hovered.day] ?? null;
+	function onSelectRange(start: string, end: string): void {
+		if (finalizeMode && onSelectSlot) onSelectSlot(start, end);
 	}
 
-	let hoveredSlotValue = $derived(hoveredSlot());
-
-	// The participant ids that are unavailable in the hovered slot (busy or not
-	// responded). When nothing is hovered, all members stay fully visible.
+	// Resolve the hovered range into the participant ids that are unavailable
+	// (busy or not responded), for dimming the member list.
 	let unavailableIds = $derived.by(() => {
-		const slot = hoveredSlotValue;
-		if (!slot) return new Set<string>();
-		return new Set([...slot.busy, ...slot.not_responded].map((p) => p.id));
+		if (!hover) return new SvelteSet<string>();
+		const day = heatmap.days[hover.day];
+		const rangeStart = DateTime.fromISO(addMinutesUtc(day.start_ts, hover.start_minute), {
+			zone: 'utc'
+		});
+		const rangeEnd = DateTime.fromISO(addMinutesUtc(day.start_ts, hover.end_minute), {
+			zone: 'utc'
+		});
+		const ids = new SvelteSet<string>();
+		for (const pb of heatmap.participant_busy) {
+			const overlaps = pb.busy.some(([s, e]) => {
+				const st = DateTime.fromISO(s, { zone: 'utc' });
+				const et = DateTime.fromISO(e, { zone: 'utc' });
+				return st.isValid && et.isValid && st < rangeEnd && rangeStart < et;
+			});
+			if (overlaps) ids.add(pb.participant.id);
+		}
+		for (const p of heatmap.not_responded) ids.add(p.id);
+		return ids;
 	});
 
-	// When in finalize mode, clicking a cell reports its UTC interval upward.
-	// Only cells inside the organizer's availability window are selectable.
-	const windowRange = $derived.by(() => {
-		const w = heatmap.organizer_window;
-		if (!w) return null;
-		return { start: w.start_offset_minutes, end: w.end_offset_minutes };
+	// A short readout of the hovered time for the tooltip.
+	let hoverLabel = $derived.by(() => {
+		if (!hover) return null;
+		const day = heatmap.days[hover.day];
+		const s = addMinutesUtc(day.start_ts, hover.start_minute);
+		const e = addMinutesUtc(day.start_ts, hover.end_minute);
+		const fmt = (ts: string) => DateTime.fromISO(ts, { zone: 'utc' }).toFormat('ccc LLL d HH:mm');
+		return `${fmt(s)} – ${fmt(e)}`;
 	});
 
-	function isInWindow(row: number): boolean {
-		if (!windowRange) return true;
-		const r = heatmap.rows[row];
-		return (
-			r.offset_minutes >= windowRange.start &&
-			r.offset_minutes + r.duration_minutes <= windowRange.end
-		);
-	}
+	let hasReadonlyLayers = $derived(
+		heatmap.layers.some((l) => l.readonly) || heatmap.my_manual_busy.length > 0
+	);
 
-	function handleSelect(row: number, day: number): void {
-		if (!finalizeMode || !onSelectSlot) return;
-		if (!isInWindow(row)) return;
-		const [start, end] = cellInterval(row, day);
-		onSelectSlot(start, end);
-	}
+	let filtered = $derived(filterIds.size > 0);
+
+	// Toggle wide day columns (the grid scrolls horizontally) vs. fitting all days.
+	let fullWidth = $state(false);
 </script>
-
-<svelte:window
-	onpointerup={() => {
-		pressEnd(true);
-	}}
-	onpointercancel={() => {
-		pressEnd(false);
-	}}
-/>
 
 <div class="space-y-4">
 	<div class="flex items-center justify-between">
-		<div class="flex items-center gap-3">
+		<div>
 			<h2 class="text-lg font-semibold text-gray-900">{heatmap.title}</h2>
-			{#if heatmap.organizer_window}
-				<span class="rounded bg-gray-100 px-2 py-1 text-xs text-gray-600">
-					Organizer window: {heatmap.organizer_window.reference_label}
-					({heatmap.organizer_window.start_label} – {heatmap.organizer_window.end_label} your time)
-				</span>
+			<div class="mt-0.5 h-5 overflow-hidden text-xs font-medium text-indigo-700">
+				<p class="truncate">{hoverLabel ?? ''}</p>
+			</div>
+		</div>
+		<div class="flex items-center gap-2">
+			<Button type="button" variant="secondary" onclick={() => (fullWidth = !fullWidth)}>
+				{fullWidth ? 'Fit days' : 'Full width'}
+			</Button>
+			{#if heatmap.can_edit}
+				{#if editing}
+					<form
+						method="POST"
+						action="?/update-availability"
+						use:enhance={() => {
+							return ({ result }) => {
+								if (result.type === 'success') {
+									// Saved: leave editing mode; the loaders re-run so the heatmap
+									// reflects the new availability.
+									editing = false;
+									slots = [];
+									hover = null;
+								}
+							};
+						}}
+						onsubmit={onSave}
+					>
+						<input type="hidden" name="unavailable" value="" />
+						<div class="flex items-center gap-2">
+							<Button type="submit">Save</Button>
+							<Button type="button" variant="secondary" onclick={cancelEdit}>
+								<CloseIcon class="h-4 w-4" />
+								Cancel
+							</Button>
+						</div>
+					</form>
+				{:else}
+					<Button type="button" variant="secondary" onclick={enterEdit}>
+						<EditIcon class="h-4 w-4" />
+						Edit availability
+					</Button>
+				{/if}
 			{/if}
 		</div>
-		{#if heatmap.can_edit}
-			{#if editing}
-				<form method="POST" action="?/update-availability" use:enhance onsubmit={onSave}>
-					<input type="hidden" name="busy_cells" value="" />
-					<input type="hidden" name="free_cells" value="" />
-					<div class="flex items-center gap-2">
-						<Button type="submit">Save</Button>
-						<Button type="button" variant="secondary" onclick={() => (editing = false)}>
-							<CloseIcon class="h-4 w-4" />
-							Cancel
-						</Button>
-					</div>
-				</form>
-			{:else}
-				<Button type="button" variant="secondary" onclick={enterEdit}>
-					<EditIcon class="h-4 w-4" />
-					Edit availability
-				</Button>
-			{/if}
-		{/if}
 	</div>
 
 	{#if saveError}
@@ -302,22 +222,48 @@
 		</div>
 	{/if}
 
+	{#if editing}
+		<div class="flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-gray-600">
+			<span class="flex items-center gap-1">
+				<span class="inline-block h-3 w-3 rounded bg-white ring-1 ring-gray-300"></span>
+				Available
+			</span>
+			{#each heatmap.layers as layer (layer.id)}
+				{#if layer.readonly}
+					<span class="flex items-center gap-1">
+						<span class="inline-block h-3 w-3 rounded {layer.color}"></span>
+						{layer.label}
+					</span>
+				{/if}
+			{/each}
+			<span class="flex items-center gap-1">
+				<span class="inline-block h-3 w-3 rounded bg-indigo-500"></span>
+				Unavailable (drag to add)
+			</span>
+		</div>
+		{#if !hasReadonlyLayers}
+			<div class="rounded-md bg-indigo-50 p-3 text-sm text-indigo-800">
+				Everything is available. Drag on a day to mark times you are unavailable.
+			</div>
+		{/if}
+	{/if}
+
 	<div class="flex flex-col gap-6 lg:flex-row">
 		<HeatmapGrid
 			heatmap={gridHeatmap}
-			filtered={filterIds.size > 0}
 			{editing}
 			selectable={finalizeMode && !editing}
 			{selectedStart}
+			{selectedEnd}
 			finalizedStart={gridHeatmap.finalized_start_ts}
-			{windowRange}
-			{busyCells}
-			onToggle={toggleCell}
-			onPaintStart={pressStart}
-			onPaintMove={paintTo}
-			onSelect={handleSelect}
-			onHover={(row: number, day: number) => (hovered = { row, day })}
-			onLeave={() => (hovered = null)}
+			finalizedEnd={gridHeatmap.finalized_end_ts}
+			{filtered}
+			{fullWidth}
+			{slots}
+			onSlotsChange={(next: [string, string][]) => (slots = next)}
+			{onSelectRange}
+			onHover={(range: { day: number; start_minute: number; end_minute: number } | null) =>
+				(hover = range)}
 		/>
 		<ParticipantList
 			participants={heatmap.participants}

@@ -20,8 +20,7 @@
 		<div>
 			<h3 class="font-semibold text-gray-900">{event.title}</h3>
 			<p class="mt-1 text-sm text-gray-500">
-				{event.date_range_start} → {event.date_range_end} · {event.time_window_start.slice(0, 5)}–
-				{event.time_window_end.slice(0, 5)}
+				{event.date_range_start} → {event.date_range_end}
 			</p>
 		</div>
 		<span

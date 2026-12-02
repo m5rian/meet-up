@@ -1,32 +1,41 @@
 /**
- * Assembles the full heatmap grid for an event, in the viewer's local time zone.
+ * Assembles the full heatmap data for an event, in the viewer's local time zone.
  *
- * The grid is participant-centric (ARCHITECTURE.md §3.3): rows and day columns
- * are rendered in the viewer's local time zone, while the organizer's daily
- * availability window is projected onto the viewer's local axis.
+ * The heatmap is a continuous timeline (ARCHITECTURE.md §3.3): each day is a
+ * 00:00–24:00 column and availability is rendered as a per-minute free count.
+ * The grid is participant-centric: days are in the viewer's local time zone,
+ * and availability boundaries (from calendars, sleep, and custom unavailability)
+ * are exact to the minute.
  */
 import { DateTime } from 'luxon';
 import { and, eq, inArray } from 'drizzle-orm';
 import { db } from './db';
 import { calendarBlocks, calendars, events, manualBlocks, participants, users } from './db/schema';
 import type {
+	AvailabilityLayer,
+	AvailabilityRun,
 	HeatmapData,
 	HeatmapDay,
-	HeatmapRow,
-	HeatmapSlot,
+	ParticipantBusy,
 	ParticipantSummary
 } from '$lib/types';
 import type { CalendarDate, TimeOfDay, UtcTimestamp } from './time';
-import {
-	addDays,
-	expandDailyWindow,
-	formatDayLabel,
-	formatTime12InZone,
-	formatTimeInZone,
-	localToUtc,
-	tzShortName
-} from './time';
-import { computeBusyIntervals, isBusyAt, type UtcInterval } from './free-busy';
+import { addDays, expandDailyWindow, formatDayLabel, localToUtc } from './time';
+import { computeBusyIntervals, mergeIntervals, type UtcInterval } from './free-busy';
+
+/** Colors assigned to each of the viewer's calendars (by creation order). */
+const CALENDAR_COLORS = [
+	'bg-sky-300',
+	'bg-amber-300',
+	'bg-emerald-300',
+	'bg-fuchsia-300',
+	'bg-rose-300',
+	'bg-teal-300',
+	'bg-violet-300',
+	'bg-lime-300'
+];
+/** Fixed color for the sleep layer in the editing overlay. */
+const SLEEP_COLOR = 'bg-slate-400';
 
 export interface EventRow {
 	id: string;
@@ -37,9 +46,6 @@ export interface EventRow {
 	tz_id: string;
 	date_range_start: CalendarDate;
 	date_range_end: CalendarDate;
-	time_window_start: TimeOfDay;
-	time_window_end: TimeOfDay;
-	slot_granularity_minutes: number;
 	finalized_start_ts: string | null;
 	finalized_end_ts: string | null;
 }
@@ -50,7 +56,6 @@ interface ParticipantAvailability {
 	tz_id: string;
 	calendar_blocks: UtcInterval[];
 	manual_busy: UtcInterval[];
-	manual_free: UtcInterval[];
 }
 
 /**
@@ -68,9 +73,6 @@ export function getEventBySlug(slug: string): EventRow | null {
 		tz_id: row.tz_id,
 		date_range_start: row.date_range_start,
 		date_range_end: row.date_range_end,
-		time_window_start: row.time_window_start,
-		time_window_end: row.time_window_end,
-		slot_granularity_minutes: row.slot_granularity_minutes,
 		finalized_start_ts: row.finalized_start_ts,
 		finalized_end_ts: row.finalized_end_ts
 	};
@@ -130,12 +132,13 @@ function loadParticipants(
 				.where(inArray(manualBlocks.participant_id, participantIds))
 				.all()
 		: [];
-	const manualByParticipant = new Map<string, { busy: UtcInterval[]; free: UtcInterval[] }>();
+	const manualByParticipant = new Map<string, UtcInterval[]>();
 	for (const m of manualRows) {
-		const entry = manualByParticipant.get(m.participant_id) ?? { busy: [], free: [] };
-		if (m.busy) entry.busy.push({ start_ts: m.start_ts, end_ts: m.end_ts });
-		else entry.free.push({ start_ts: m.start_ts, end_ts: m.end_ts });
-		manualByParticipant.set(m.participant_id, entry);
+		// Only busy = 1 (custom unavailability) rows exist; busy = 0 was retired.
+		if (!m.busy) continue;
+		const list = manualByParticipant.get(m.participant_id) ?? [];
+		list.push({ start_ts: m.start_ts, end_ts: m.end_ts });
+		manualByParticipant.set(m.participant_id, list);
 	}
 
 	const calendarRows = userIds.length
@@ -153,7 +156,7 @@ function loadParticipants(
 		: [];
 	// Floating blocks are stored as wall-clock times; convert them to UTC in the
 	// calendar owner's time zone so they can be compared against the UTC grid
-	// slots (ARCHITECTURE.md §3.4).
+	// (ARCHITECTURE.md §3.4).
 	const tzByUser = new Map(userRows.map((u) => [u.id, u.tz_id ?? 'UTC']));
 	const calendarByUser = new Map<string, UtcInterval[]>();
 	for (const c of calendarRows) {
@@ -174,7 +177,6 @@ function loadParticipants(
 	for (const p of participantRows) {
 		const user = userById.get(p.user_id);
 		if (!user) continue;
-		const manual = manualByParticipant.get(p.id) ?? { busy: [], free: [] };
 		availabilities.push({
 			participant: {
 				id: p.id,
@@ -190,8 +192,7 @@ function loadParticipants(
 					: null,
 			tz_id: user.tz_id ?? 'UTC',
 			calendar_blocks: calendarByUser.get(p.user_id) ?? [],
-			manual_busy: manual.busy,
-			manual_free: manual.free
+			manual_busy: manualByParticipant.get(p.id) ?? []
 		});
 		if (p.user_id === viewerId) {
 			viewerParticipantId = p.id;
@@ -200,6 +201,56 @@ function loadParticipants(
 	}
 
 	return { availabilities, viewerParticipantId, viewerHasOpened };
+}
+
+/**
+ * Load a user's calendars (with their merged busy blocks) for the editing
+ * overlay, ordered by creation time so colors stay stable.
+ */
+function loadCalendarLayers(userId: string, tzId: string): AvailabilityLayer[] {
+	const calendarRows = db
+		.select({ id: calendars.id, name: calendars.name, created_at: calendars.created_at })
+		.from(calendars)
+		.where(eq(calendars.user_id, userId))
+		.orderBy(calendars.created_at)
+		.all();
+	const calendarById = new Map(calendarRows.map((c) => [c.id, c.name]));
+
+	const blockRows = db
+		.select({
+			calendar_id: calendarBlocks.calendar_id,
+			start_ts: calendarBlocks.start_ts,
+			end_ts: calendarBlocks.end_ts,
+			is_floating: calendarBlocks.is_floating
+		})
+		.from(calendarBlocks)
+		.where(
+			inArray(
+				calendarBlocks.calendar_id,
+				calendarRows.map((c) => c.id)
+			)
+		)
+		.all();
+
+	const blocksByCalendar = new Map<string, UtcInterval[]>();
+	for (const b of blockRows) {
+		const block = b.is_floating
+			? floatingToUtc(b.start_ts, b.end_ts, tzId)
+			: { start_ts: b.start_ts, end_ts: b.end_ts };
+		if (!block) continue;
+		const list = blocksByCalendar.get(b.calendar_id) ?? [];
+		list.push(block);
+		blocksByCalendar.set(b.calendar_id, list);
+	}
+
+	return calendarRows.map((c, i) => ({
+		id: `cal_${c.id}`,
+		label: calendarById.get(c.id) ?? 'Calendar',
+		color: CALENDAR_COLORS[i % CALENDAR_COLORS.length],
+		// Within a calendar, overlapping blocks merge into a single block.
+		blocks: mergeIntervals(blocksByCalendar.get(c.id) ?? []).map((b) => [b.start_ts, b.end_ts]),
+		readonly: true
+	}));
 }
 
 /**
@@ -223,13 +274,11 @@ export function buildHeatmap(event: EventRow, viewerId: string, viewerTzId: stri
 		return true;
 	});
 
-	// Build the grid in the viewer's local time zone.
+	// Build the day columns in the viewer's local time zone.
 	const days = buildDays(event.date_range_start, event.date_range_end, viewerTzId);
-	const rows = buildRows(event, viewerTzId);
 
 	// Each counted participant's final busy intervals only depend on the event's
-	// date range, not on the cell. Compute them once up front instead of once per
-	// grid cell (previously O(rows × days × participants) recomputation).
+	// date range, not on the day/minute. Compute them once up front.
 	const busyByParticipant = new Map(
 		counted.map((a) => [
 			a.participant.id,
@@ -239,62 +288,44 @@ export function buildHeatmap(event: EventRow, viewerId: string, viewerTzId: stri
 					tz_id: a.tz_id,
 					calendar_blocks: a.calendar_blocks,
 					manual_busy: a.manual_busy,
-					manual_free: a.manual_free
+					manual_free: []
 				},
 				event.date_range_start,
 				event.date_range_end
 			)
 		])
 	);
+
+	// The continuous read model: per day, a run-length encoded free count.
+	const totalCounted = counted.length;
+	const runs = days.map((day) => computeDayRuns(day, busyByParticipant, totalCounted));
+
+	const participantBusy: ParticipantBusy[] = counted.map((a) => ({
+		participant: a.participant,
+		busy: (busyByParticipant.get(a.participant.id) ?? []).map((b) => [b.start_ts, b.end_ts])
+	}));
+
 	const notResponded = availabilities.filter((a) => !counted.includes(a)).map((a) => a.participant);
 
-	const cells: HeatmapSlot[][] = [];
-	for (const row of rows) {
-		const rowCells: HeatmapSlot[] = [];
-		for (const day of days) {
-			// The cell's actual UTC interval = viewer-local midnight of that day + row offset.
-			const slot: UtcInterval = {
-				start_ts: addMinutesUtc(day.start_ts, row.offset_minutes),
-				end_ts: addMinutesUtc(day.start_ts, row.offset_minutes + row.duration_minutes)
-			};
-			const free: ParticipantSummary[] = [];
-			const busy: ParticipantSummary[] = [];
-			for (const a of counted) {
-				const busyBlocks = busyByParticipant.get(a.participant.id);
-				if (busyBlocks && isBusyAt(slot, busyBlocks)) busy.push(a.participant);
-				else free.push(a.participant);
-			}
-			const freeRatio =
-				free.length + busy.length > 0 ? free.length / (free.length + busy.length) : 0;
-			rowCells.push({ free_ratio: freeRatio, free, busy, not_responded: notResponded });
-		}
-		cells.push(rowCells);
+	// The current user's editing layers: per-calendar blocks (each its own color),
+	// the sleep layer, and their existing custom unavailability.
+	const layers: AvailabilityLayer[] = loadCalendarLayers(viewerId, viewerTzId);
+
+	const viewerAvail = availabilities.find((a) => a.participant.id === viewerParticipantId);
+	if (viewerAvail?.sleep) {
+		layers.push({
+			id: 'sleep',
+			label: 'Sleep',
+			color: SLEEP_COLOR,
+			blocks: expandSleepWindowForEvent(viewerAvail.sleep, viewerAvail.tz_id, event).map((b) => [
+				b.start_ts,
+				b.end_ts
+			]),
+			readonly: true
+		});
 	}
 
-	// The organizer's daily availability window projected onto the viewer's axis.
-	const organizerWindow = buildOrganizerWindow(event, viewerTzId);
-
-	// The current user's own blocks, for the editing overlay.
-	const viewerAvail = availabilities.find((a) => a.participant.id === viewerParticipantId);
-	const mySleepBlocks = viewerAvail?.sleep
-		? expandSleepWindowForEvent(viewerAvail.sleep, viewerAvail.tz_id, event)
-		: [];
-	const myCalendarBlocks = viewerAvail?.calendar_blocks ?? [];
 	const myManualBusy = viewerAvail?.manual_busy ?? [];
-	const myManualFree = viewerAvail?.manual_free ?? [];
-	const myBusyBlocks = viewerAvail
-		? computeBusyIntervals(
-				{
-					sleep: viewerAvail.sleep,
-					tz_id: viewerAvail.tz_id,
-					calendar_blocks: viewerAvail.calendar_blocks,
-					manual_busy: viewerAvail.manual_busy,
-					manual_free: viewerAvail.manual_free
-				},
-				event.date_range_start,
-				event.date_range_end
-			)
-		: [];
 
 	return {
 		event_id: event.id,
@@ -306,17 +337,59 @@ export function buildHeatmap(event: EventRow, viewerId: string, viewerTzId: stri
 		is_pending_invite: isPendingInvite,
 		participant_id: viewerParticipantId,
 		days,
-		rows,
-		cells,
+		runs,
 		participants: counted.map((a) => a.participant),
-		organizer_window: organizerWindow,
+		participant_busy: participantBusy,
+		not_responded: notResponded,
+		layers,
 		my_manual_busy: myManualBusy.map((b) => [b.start_ts, b.end_ts]),
-		my_manual_free: myManualFree.map((b) => [b.start_ts, b.end_ts]),
-		my_sleep_blocks: mySleepBlocks.map((b) => [b.start_ts, b.end_ts]),
-		my_calendar_blocks: myCalendarBlocks.map((b) => [b.start_ts, b.end_ts]),
-		my_busy_blocks: myBusyBlocks.map((b) => [b.start_ts, b.end_ts]),
-		finalized_start_ts: event.finalized_start_ts
+		finalized_start_ts: event.finalized_start_ts,
+		finalized_end_ts: event.finalized_end_ts
 	};
+}
+
+/**
+ * Compute a day column's availability as run-length-encoded free counts. Each
+ * minute offset (from viewer-local midnight) gets a free count = total counted
+ * minus the number of counted participants busy at that minute. Contiguous
+ * minutes with the same count collapse into a single run.
+ */
+function computeDayRuns(
+	day: HeatmapDay,
+	busyByParticipant: Map<string, UtcInterval[]>,
+	totalCounted: number
+): AvailabilityRun[] {
+	const MINUTES = 24 * 60;
+	const dayStart = DateTime.fromISO(day.start_ts, { zone: 'utc' });
+	const busyAt: number[] = new Array<number>(MINUTES).fill(0);
+
+	for (const intervals of busyByParticipant.values()) {
+		for (const iv of intervals) {
+			const s = DateTime.fromISO(iv.start_ts, { zone: 'utc' });
+			const e = DateTime.fromISO(iv.end_ts, { zone: 'utc' });
+			if (!s.isValid || !e.isValid) continue;
+			// Skip intervals entirely outside this day column.
+			if (e <= dayStart) continue;
+			const dayEnd = dayStart.plus({ minutes: MINUTES });
+			if (s >= dayEnd) continue;
+			// Clamp the interval to the day, then map to minute offsets.
+			const lo = s < dayStart ? dayStart : s;
+			const hi = e > dayEnd ? dayEnd : e;
+			const loMin = Math.max(0, Math.round(lo.diff(dayStart, 'minutes').minutes));
+			const hiMin = Math.min(MINUTES, Math.round(hi.diff(dayStart, 'minutes').minutes));
+			for (let m = loMin; m < hiMin; m++) busyAt[m]++;
+		}
+	}
+
+	const runs: AvailabilityRun[] = [];
+	for (let m = 0; m < MINUTES;) {
+		const freeCount = totalCounted - busyAt[m];
+		let len = 1;
+		while (m + len < MINUTES && totalCounted - busyAt[m + len] === freeCount) len++;
+		runs.push({ start_minute: m, minutes: len, free_count: freeCount });
+		m += len;
+	}
+	return runs;
 }
 
 /** Build the day columns in the viewer's local time zone. */
@@ -335,34 +408,6 @@ function buildDays(start: CalendarDate, end: CalendarDate, viewerTzId: string): 
 		date = addDays(date, 1);
 	}
 	return days;
-}
-
-/**
- * Build the time rows for a single day, in the viewer's local time zone.
- *
- * Rows are expressed as offsets from the viewer's local midnight so the same
- * clock times apply to every day column (the day columns are handled
- * separately by `buildDays`).
- */
-function buildRows(event: EventRow, viewerTzId: string): HeatmapRow[] {
-	const granularity = event.slot_granularity_minutes;
-	const rows: HeatmapRow[] = [];
-	// Use the first day of the range as the reference date for generating labels.
-	const refDate = event.date_range_start;
-	const dayStart = localToUtc(refDate, '00:00:00', viewerTzId);
-	const dayEnd = localToUtc(addDays(refDate, 1), '00:00:00', viewerTzId);
-	let offset = 0;
-	while (offset < 24 * 60) {
-		const slotStart = addMinutesUtc(dayStart, offset);
-		if (slotStart >= dayEnd) break;
-		rows.push({
-			offset_minutes: offset,
-			duration_minutes: granularity,
-			label: formatTimeInZone(slotStart, viewerTzId)
-		});
-		offset += granularity;
-	}
-	return rows;
 }
 
 /**
@@ -385,58 +430,15 @@ function wallClockToUtc(wall: string, tzId: string): UtcTimestamp | null {
 	return localToUtc(match[1], match[2], tzId);
 }
 
-/** Add a number of minutes to a UTC ISO timestamp. */
-function addMinutesUtc(ts: UtcTimestamp, minutes: number): UtcTimestamp {
-	const iso = DateTime.fromISO(ts, { zone: 'utc' })
-		.plus({ minutes })
-		.toISO({ suppressMilliseconds: true });
-	if (!iso) throw new Error(`Failed to add minutes to ${ts}`);
-	return iso;
-}
-
-/** Project the organizer's daily availability window onto the viewer's local axis. */
-function buildOrganizerWindow(
-	event: EventRow,
-	viewerTzId: string
-): HeatmapData['organizer_window'] {
-	// Use the first day of the range as the reference date for the projection.
-	const refDate = event.date_range_start;
-	const { start_ts, end_ts } = expandDailyWindow(
-		refDate,
-		event.time_window_start,
-		event.time_window_end,
-		event.tz_id
-	);
-	const startLabel = formatTimeInZone(start_ts, viewerTzId);
-	const endLabel = formatTimeInZone(end_ts, viewerTzId);
-	const refStart = formatTime12InZone(start_ts, event.tz_id);
-	const refEnd = formatTime12InZone(end_ts, event.tz_id);
-	const tzShort = tzShortName(event.tz_id, start_ts);
-	// The window's position in the viewer's local day, aligned to grid row
-	// offsets (minutes from the viewer's local midnight of the reference date).
-	// Both are concrete instants, so this stays correct across DST.
-	const viewerMidnight = DateTime.fromISO(localToUtc(refDate, '00:00:00', viewerTzId));
-	const startOffset = Math.round(
-		DateTime.fromISO(start_ts).diff(viewerMidnight, 'minutes').minutes
-	);
-	const endOffset = Math.round(DateTime.fromISO(end_ts).diff(viewerMidnight, 'minutes').minutes);
-	return {
-		start_label: startLabel,
-		end_label: endLabel,
-		reference_label: `${refStart} – ${refEnd} ${tzShort}`,
-		start_offset_minutes: startOffset,
-		end_offset_minutes: endOffset
-	};
-}
-
-/** Expand the sleep window for every day in the event's range. */
+/** Expand the sleep window for every day in the event's range (plus the day
+ * before, so the first day's early-morning sleep is included). */
 function expandSleepWindowForEvent(
 	sleep: { start: TimeOfDay; end: TimeOfDay },
 	tzId: string,
 	event: EventRow
 ): UtcInterval[] {
 	const out: UtcInterval[] = [];
-	let date = event.date_range_start;
+	let date = addDays(event.date_range_start, -1);
 	while (date <= event.date_range_end) {
 		const { start_ts, end_ts } = expandDailyWindow(date, sleep.start, sleep.end, tzId);
 		out.push({ start_ts, end_ts });

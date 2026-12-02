@@ -19,6 +19,6 @@
 	<AppHeader username={data.user.username} profilePicture={data.profilePicture} />
 {/if}
 
-<main class="mx-auto max-w-5xl px-4 py-6">
+<main class="px-4 py-6">
 	{@render children()}
 </main>

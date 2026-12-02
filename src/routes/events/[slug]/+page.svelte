@@ -12,8 +12,6 @@
 		tz_id: string;
 		date_range_start: string;
 		date_range_end: string;
-		time_window_start: string;
-		time_window_end: string;
 		finalized_start_ts: string | null;
 		finalized_end_ts: string | null;
 	}
@@ -119,8 +117,7 @@
 		<div>
 			<h1 class="text-xl font-bold text-gray-900">{data.event.title}</h1>
 			<p class="mt-1 text-sm text-gray-500">
-				{data.event.date_range_start} → {data.event.date_range_end} · daily
-				{data.event.time_window_start.slice(0, 5)}–{data.event.time_window_end.slice(0, 5)} ·
+				{data.event.date_range_start} → {data.event.date_range_end} ·
 				{data.event.visibility === 'private' ? 'Private' : 'Link'} event
 			</p>
 			{#if data.event.tz_id}
@@ -182,14 +179,14 @@
 			</h2>
 			{#if !finalizeMode}
 				<p class="mb-3 text-sm text-gray-500">
-					Pick a slot on the heatmap to set the meeting time. It must fall inside the availability
-					window and date range.
+					Drag across a day on the heatmap to set the meeting's start and end time. It must fall
+					within the date range.
 				</p>
-				<Button type="button" onclick={startFinalize}>Choose a slot</Button>
+				<Button type="button" onclick={startFinalize}>Choose a time</Button>
 			{:else}
 				<p class="mb-3 text-sm text-gray-500">
-					Click a cell on the heatmap to set the meeting time. The chosen slot is finalized
-					immediately and shown to everyone.
+					Drag across a day on the heatmap to mark the meeting's start and end. The chosen range is
+					finalized immediately and shown to everyone.
 				</p>
 				<div class="flex flex-wrap items-center gap-3">
 					{#if selectedLabel}
@@ -231,6 +228,6 @@
 	{/if}
 
 	<section class="rounded-lg border border-gray-200 bg-white p-4 shadow-sm">
-		<Heatmap heatmap={data.heatmap} {finalizeMode} {selectedStart} {onSelectSlot} />
+		<Heatmap heatmap={data.heatmap} {finalizeMode} {selectedStart} {selectedEnd} {onSelectSlot} />
 	</section>
 </div>

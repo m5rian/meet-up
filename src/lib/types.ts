@@ -54,9 +54,6 @@ export interface EventSummary {
 	tz_id: string;
 	date_range_start: string; // 'YYYY-MM-DD'
 	date_range_end: string; // 'YYYY-MM-DD'
-	time_window_start: string; // local wall-clock 'HH:mm:ss'
-	time_window_end: string; // local wall-clock 'HH:mm:ss'
-	slot_granularity_minutes: number;
 	finalized_start_ts: string | null;
 	finalized_end_ts: string | null;
 	created_at: number;
@@ -77,16 +74,7 @@ export interface ParticipantSummary {
 	is_organizer: boolean;
 }
 
-/** A single grid cell's availability breakdown for the hover tooltip. */
-export interface HeatmapSlot {
-	/** 0..1 fraction of counted participants who are free. */
-	free_ratio: number;
-	free: ParticipantSummary[];
-	busy: ParticipantSummary[];
-	not_responded: ParticipantSummary[];
-}
-
-/** A day column in the heatmap grid. */
+/** A day column in the continuous heatmap. */
 export interface HeatmapDay {
 	/** 'YYYY-MM-DD' in the viewer's local time zone. */
 	date: string;
@@ -98,28 +86,43 @@ export interface HeatmapDay {
 	end_ts: string;
 }
 
-/** A row (time slot) in the heatmap grid. */
-export interface HeatmapRow {
-	/** Minutes from the viewer's local midnight to this slot's start. */
-	offset_minutes: number;
-	/** Slot duration in minutes (the event's granularity). */
-	duration_minutes: number;
-	/** Display label, e.g. '09:00'. */
-	label: string;
+/**
+ * A contiguous run of minutes within one day column where the number of free
+ * participants is constant. The continuous heatmap is rendered from these runs
+ * so availability boundaries stay exact to the minute.
+ */
+export interface AvailabilityRun {
+	/** Start minute offset from the viewer-local midnight of that day (0..1440). */
+	start_minute: number;
+	/** Length of the run in minutes (>= 1). */
+	minutes: number;
+	/** Number of counted participants who are free across this run. */
+	free_count: number;
 }
 
-/** The organizer's daily availability window projected into the viewer's local axis. */
-export interface OrganizerWindow {
-	/** Viewer-local start time-of-day, e.g. '14:00'. */
-	start_label: string;
-	/** Viewer-local end time-of-day, e.g. '23:00'. */
-	end_label: string;
-	/** Human-readable reference, e.g. '9:00 AM – 6:00 PM EDT'. */
-	reference_label: string;
-	/** The window's start offset in minutes from viewer-local midnight, aligned to grid row offsets. */
-	start_offset_minutes: number;
-	/** The window's end offset in minutes from viewer-local midnight, aligned to grid row offsets. */
-	end_offset_minutes: number;
+/** A participant plus their merged busy intervals, used for hover tooltips. */
+export interface ParticipantBusy {
+	participant: ParticipantSummary;
+	/** Merged busy intervals as [start,end] UTC ISO pairs. */
+	busy: [string, string][];
+}
+
+/**
+ * A colored unavailability layer shown in the editing overlay. Calendar and sleep
+ * layers are read-only (rendered from imported data); the custom layer holds the
+ * user's drag-created unavailability slots.
+ */
+export interface AvailabilityLayer {
+	/** Stable id: 'cal_<calendarId>', 'sleep', or 'custom'. */
+	id: string;
+	/** Display label (calendar name, 'Sleep', 'Unavailable'). */
+	label: string;
+	/** Tailwind background class used to color this layer's blocks. */
+	color: string;
+	/** Merged blocks as [start,end] UTC ISO pairs. */
+	blocks: [string, string][];
+	/** True when this layer cannot be edited directly in the event view. */
+	readonly: boolean;
 }
 
 /** The fully-shaped data the heatmap component renders. */
@@ -138,22 +141,20 @@ export interface HeatmapData {
 	/** The current user's participant id, when they have one. */
 	participant_id: string | null;
 	days: HeatmapDay[];
-	rows: HeatmapRow[];
-	/** cells[rowIndex][dayIndex] */
-	cells: HeatmapSlot[][];
+	/** Per-day availability bands, index-aligned with `days`. */
+	runs: AvailabilityRun[][];
 	/** The counted participants shown in the grid, used for the member list. */
 	participants: ParticipantSummary[];
-	organizer_window: OrganizerWindow | null;
-	/** The current user's manual busy blocks for this event, as [start,end] UTC ISO pairs. */
+	/** Merged busy intervals per counted participant, for hover tooltips. */
+	participant_busy: ParticipantBusy[];
+	/** Participants not counted (private, unopened invites). */
+	not_responded: ParticipantSummary[];
+	/** The current user's unavailability layers for the editing overlay. */
+	layers: AvailabilityLayer[];
+	/** The current user's custom unavailability slots, as [start,end] UTC ISO pairs. */
 	my_manual_busy: [string, string][];
-	/** The current user's manual free blocks for this event, as [start,end] UTC ISO pairs. */
-	my_manual_free: [string, string][];
-	/** The current user's sleep window projected onto this event, as [start,end] UTC ISO pairs. */
-	my_sleep_blocks: [string, string][];
-	/** The current user's calendar busy blocks clipped to this event, as [start,end] UTC ISO pairs. */
-	my_calendar_blocks: [string, string][];
-	/** The current user's final busy blocks for this event (union minus manual free). */
-	my_busy_blocks: [string, string][];
 	/** The finalized meeting's start timestamp (UTC ISO), or null when not yet finalized. */
 	finalized_start_ts: string | null;
+	/** The finalized meeting's end timestamp (UTC ISO), or null when not yet finalized. */
+	finalized_end_ts: string | null;
 }

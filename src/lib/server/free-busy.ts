@@ -1,13 +1,14 @@
 /**
- * Free/busy computation for the heatmap grid.
+ * Free/busy computation for the heatmap.
  *
- * A user's final busy state for a grid cell is the union of busy sources minus
- * any manual free override (ARCHITECTURE.md §3.5):
+ * Availability is everything-free-by-default: a user is busy only where they
+ * have an unavailable source. A user's final busy intervals for an event are
+ * the union of their sleep window, calendar blocks, and custom unavailability:
  *
- *   busy = ( sleep_window ∪ calendar_blocks ∪ manual_busy_blocks ) − manual_free_blocks
+ *   busy = sleep_window ∪ calendar_blocks ∪ manual_busy_blocks
  *
- * Any overlap between a busy block and a grid cell blocks the whole cell; gaps
- * between blocks are assumed free.
+ * Any overlap between a busy block and a time range blocks that range; gaps
+ * between blocks are assumed free. The manual "free" override was retired.
  */
 import type { CalendarDate, TimeOfDay, UtcTimestamp } from './time';
 import { addDays, expandDailyWindow, localToUtc } from './time';
@@ -35,6 +36,9 @@ export interface AvailabilityInput {
 /**
  * Expand the user's sleep window into UTC intervals for each day in the event's
  * date range (inclusive), using the DST-aware expansion in `expandDailyWindow`.
+ *
+ * Expansion starts one day before the range so that the first day's early-morning
+ * sleep (the tail of the night that began before the range) is included.
  */
 export function expandSleepWindow(
 	sleep: { start: TimeOfDay; end: TimeOfDay },
@@ -43,7 +47,7 @@ export function expandSleepWindow(
 	dateRangeEnd: CalendarDate
 ): UtcInterval[] {
 	const out: UtcInterval[] = [];
-	let date = dateRangeStart;
+	let date = addDays(dateRangeStart, -1);
 	while (date <= dateRangeEnd) {
 		const { start_ts, end_ts } = expandDailyWindow(date, sleep.start, sleep.end, tzId);
 		out.push({ start_ts, end_ts });
@@ -60,6 +64,10 @@ export function overlaps(a: UtcInterval, b: UtcInterval): boolean {
 /**
  * Compute a user's final busy intervals for an event, given the availability
  * inputs and the event's date range. Returns the merged busy intervals.
+ *
+ * Availability is everything-free-by-default, so busy is simply the union of
+ * the sleep window, calendar blocks, and custom unavailability (manual_busy).
+ * The `manual_free` field is retired and always ignored.
  */
 export function computeBusyIntervals(
 	input: AvailabilityInput,
@@ -77,16 +85,7 @@ export function computeBusyIntervals(
 		...input.manual_busy
 	];
 
-	// Union of busy sources.
-	const union = mergeIntervals(busySources);
-
-	// Subtract manual free overrides.
-	const free = mergeIntervals(input.manual_free);
-	const result: UtcInterval[] = [];
-	for (const block of union) {
-		result.push(...subtractInterval(block, free));
-	}
-	return mergeIntervals(result);
+	return mergeIntervals(busySources);
 }
 
 /** Merge a list of (possibly overlapping) intervals into a sorted, disjoint list. */
@@ -102,24 +101,6 @@ export function mergeIntervals(intervals: UtcInterval[]): UtcInterval[] {
 		} else {
 			out.push({ ...iv });
 		}
-	}
-	return out;
-}
-
-/** Subtract a set of free intervals from a single busy interval. */
-function subtractInterval(busy: UtcInterval, free: UtcInterval[]): UtcInterval[] {
-	const out: UtcInterval[] = [];
-	let cursor = busy.start_ts;
-	for (const f of free) {
-		if (f.end_ts <= cursor) continue;
-		if (f.start_ts >= busy.end_ts) break;
-		if (f.start_ts > cursor) {
-			out.push({ start_ts: cursor, end_ts: f.start_ts });
-		}
-		if (f.end_ts > cursor) cursor = f.end_ts;
-	}
-	if (cursor < busy.end_ts) {
-		out.push({ start_ts: cursor, end_ts: busy.end_ts });
 	}
 	return out;
 }

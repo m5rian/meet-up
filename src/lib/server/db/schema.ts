@@ -45,9 +45,6 @@ export const events = sqliteTable('events', {
 	tz_id: text('tz_id').notNull(), // organizer's IANA time zone id at creation; event's canonical timezone.
 	date_range_start: text('date_range_start').notNull(), // 'YYYY-MM-DD'
 	date_range_end: text('date_range_end').notNull(), // 'YYYY-MM-DD'
-	time_window_start: text('time_window_start').notNull(), // local wall-clock 'HH:mm:ss'
-	time_window_end: text('time_window_end').notNull(), // local wall-clock 'HH:mm:ss'
-	slot_granularity_minutes: integer('slot_granularity_minutes').notNull().default(15),
 	finalized_start_ts: text('finalized_start_ts'), // UTC ISO string
 	finalized_end_ts: text('finalized_end_ts'), // UTC ISO string
 	created_at: integer('created_at', { mode: 'timestamp_ms' })
@@ -104,8 +101,10 @@ export const calendarBlocks = sqliteTable('calendar_blocks', {
 });
 
 /**
- * Per-event manual overrides. busy: 1 = actually busy, busy: 0 = actually free.
- * Manual overrides take precedence over calendar blocks / sleep schedule where they overlap.
+ * Per-event manual unavailability. busy: 1 = the participant is unavailable in
+ * this interval. These are the custom drag-created slots on top of the user's
+ * calendar/sleep layers. Rows with busy = 0 were retired when availability
+ * became "everything free by default".
  */
 export const manualBlocks = sqliteTable('manual_blocks', {
 	id: text('id')
